@@ -29,7 +29,36 @@ const DEFAULTS = {
   idle_threshold: 50,
   // How often to refresh the cost figures from statistics (seconds).
   stats_refresh: 300,
+
+  // Layout and size
+  layout: "horizontal", // or "vertical"
+  battery_size: 96, // px
+  text_size: 100, // %
+  transparent: false,
+
+  // Show / hide
+  show_name: true,
+  show_status_detail: true,
+  show_rate: true,
+  show_today: true,
+  show_net: true,
+  show_reserve_line: true,
+  show_grid_badge: true,
+  animate: true,
+
+  // Colours: [r, g, b] or any CSS colour. Blank = theme colour.
+  color_high: null,
+  color_mid: null,
+  color_low: null,
+  low_threshold: 20, // % below which color_low is used
+  mid_threshold: 50, // % below which color_mid is used
+
+  // Tap parts of the card to open their history.
+  tap_more_info: true,
 };
+
+const toCss = (v) =>
+  Array.isArray(v) && v.length === 3 ? `rgb(${v.join(",")})` : typeof v === "string" && v ? v : null;
 
 const STAT_TTL_FALLBACK = 300;
 
@@ -256,13 +285,13 @@ class PowerwallCard extends HTMLElement {
               </div>
             </div>
             <div class="today">
-              <div class="row">
+              <div class="row c">
                 <ha-icon icon="mdi:battery-arrow-up"></ha-icon>
                 <span class="label">Charged today</span>
                 <span class="kwh c-kwh">—</span>
                 <span class="money c-cost">—</span>
               </div>
-              <div class="row">
+              <div class="row d">
                 <ha-icon icon="mdi:battery-arrow-down"></ha-icon>
                 <span class="label">Discharged today</span>
                 <span class="kwh d-kwh">—</span>
@@ -299,9 +328,40 @@ class PowerwallCard extends HTMLElement {
       nCost: $(".n-cost"),
       foot: $(".foot"),
     };
-    for (const k of ["c", "d", "n"]) {
-      this._el[`${k}Cost`].title = "";
+    this._applyConfig();
+  }
+
+  _applyConfig() {
+    const c = this._config;
+    const card = this._el.card;
+    const st = card.style;
+    st.setProperty("--pw-size", `${Math.max(32, Number(c.battery_size) || 96)}px`);
+    st.setProperty("--pw-scale", String((Number(c.text_size) || 100) / 100));
+    for (const k of ["high", "mid", "low"]) {
+      const col = toCss(c[`color_${k}`]);
+      if (col) st.setProperty(`--pw-${k}`, col);
+      else st.removeProperty(`--pw-${k}`);
     }
+    card.classList.toggle("vertical", c.layout === "vertical");
+    card.classList.toggle("transparent", !!c.transparent);
+    card.classList.toggle("no-anim", !c.animate);
+    card.classList.toggle("clickable", !!c.tap_more_info);
+    const $ = (sel) => this.shadowRoot.querySelector(sel);
+    $(".header").hidden = !c.show_name && !c.show_grid_badge;
+    this._el.name.hidden = !c.show_name;
+    $(".today").hidden = !c.show_today;
+    $(".row.net").hidden = !c.show_net;
+
+    const open = (entity) => () => {
+      if (!c.tap_more_info || !entity) return;
+      this.dispatchEvent(
+        new CustomEvent("hass-more-info", { detail: { entityId: entity }, bubbles: true, composed: true })
+      );
+    };
+    $(".battery").onclick = open(c.soc_entity);
+    $(".status").onclick = open(c.power_entity);
+    $(".row.c").onclick = open(c.charged_entity);
+    $(".row.d").onclick = open(c.discharged_entity);
   }
 
   _update() {
@@ -327,13 +387,13 @@ class PowerwallCard extends HTMLElement {
     e.level.setAttribute("y", String(168 - h));
     e.level.setAttribute("height", String(h));
     let level = "high";
-    if (pct < 20) level = "low";
-    else if (pct < 50) level = "mid";
+    if (pct < (Number(c.low_threshold) || 0)) level = "low";
+    else if (pct < (Number(c.mid_threshold) || 0)) level = "mid";
     e.card.dataset.level = level;
     e.card.dataset.mode = mode;
     e.soc.textContent = soc == null ? "—" : Math.round(soc);
 
-    if (reserve != null && reserve > 0 && reserve < 100) {
+    if (c.show_reserve_line && reserve != null && reserve > 0 && reserve < 100) {
       const y = 168 - (151 * reserve) / 100;
       e.reserve.setAttribute("y1", y);
       e.reserve.setAttribute("y2", y);
@@ -350,7 +410,7 @@ class PowerwallCard extends HTMLElement {
     // Header
     e.name.textContent = c.name;
     const grid = c.grid_status_entity && this._hass.states[c.grid_status_entity];
-    if (grid && grid.state && grid.state !== "on_grid") {
+    if (c.show_grid_badge && grid && grid.state && grid.state !== "on_grid") {
       e.chip.textContent = grid.state === "off_grid" || grid.state === "islanded" ? "Off grid" : grid.state.replace(/_/g, " ");
       e.chip.style.display = "";
     } else {
@@ -381,11 +441,19 @@ class PowerwallCard extends HTMLElement {
       e.statusText.textContent = kw == null ? "Unavailable" : "Idle";
       if (soc != null && c.capacity) sub = `${((c.capacity * soc) / 100).toFixed(1)} of ${c.capacity} kWh stored`;
     }
-    if (rate != null) {
-      const p = rate * 100;
-      sub += `${sub ? " · " : ""}Rate ${p.toFixed(p < 10 ? 1 : 0)}p/kWh`;
+    if (!c.show_status_detail) sub = "";
+    if (c.show_rate && rate != null) {
+      let r;
+      if (c.currency === "GBP") {
+        const p = rate * 100;
+        r = `${p.toFixed(p < 10 ? 1 : 0)}p/kWh`;
+      } else {
+        r = `${this._money(rate)}/kWh`;
+      }
+      sub += `${sub ? " · " : ""}Rate ${r}`;
     }
     e.statusSub.textContent = sub;
+    e.statusSub.hidden = !sub;
 
     // Today
     const ch = this._today("charged");
@@ -410,9 +478,15 @@ const STYLE = `
   ha-card[data-level="high"] { --pw-fill: var(--pw-high); }
   ha-card[data-level="mid"]  { --pw-fill: var(--pw-mid); }
   ha-card[data-level="low"]  { --pw-fill: var(--pw-low); }
+  ha-card.transparent { background: none; box-shadow: none; border: none; }
   .wrap { display: flex; gap: 20px; align-items: center; }
-  .battery { position: relative; flex: 0 0 96px; }
-  .battery svg { width: 96px; height: auto; display: block; overflow: visible; }
+  ha-card.vertical .wrap { flex-direction: column; align-items: stretch; }
+  ha-card.vertical .battery { align-self: center; }
+  .battery { position: relative; flex: 0 0 var(--pw-size, 96px); }
+  .battery svg { width: var(--pw-size, 96px); height: auto; display: block; overflow: visible; }
+  ha-card.clickable .battery, ha-card.clickable .status, ha-card.clickable .row.c, ha-card.clickable .row.d { cursor: pointer; }
+  ha-card.no-anim .flow { display: none !important; }
+  [hidden] { display: none !important; }
   .term { fill: var(--secondary-text-color, #727272); opacity: .6; }
   .body { fill: none; stroke: var(--secondary-text-color, #727272); stroke-width: 4; opacity: .6; }
   .fill { fill: var(--pw-fill); transition: y .8s ease, height .8s ease, fill .4s; opacity: .9; }
@@ -425,30 +499,29 @@ const STYLE = `
   @keyframes pw-up   { from { transform: translateY(200px); } to { transform: translateY(160px); } }
   @keyframes pw-down { from { transform: translateY(160px); } to { transform: translateY(200px); } }
   .soc { position: absolute; inset: 10px 0 0 0; display: flex; align-items: center; justify-content: center;
-         font-size: 26px; font-weight: 600; color: var(--primary-text-color, #212121); text-shadow: 0 0 6px var(--card-background-color, #fff); pointer-events: none; }
-  .soc .pct { font-size: 14px; margin-left: 1px; opacity: .8; }
+         font-size: calc(var(--pw-size, 96px) * 0.27); font-weight: 600; color: var(--primary-text-color, #212121); text-shadow: 0 0 6px var(--card-background-color, #fff); pointer-events: none; }
+  .soc .pct { font-size: .55em; margin-left: 1px; opacity: .8; }
   .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
   .header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .name { font-size: 18px; font-weight: 500; color: var(--primary-text-color, #212121); }
-  .grid-chip { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--pw-low); color: #fff; text-transform: capitalize; }
+  .name { font-size: calc(18px * var(--pw-scale, 1)); font-weight: 500; color: var(--primary-text-color, #212121); }
+  .grid-chip { font-size: calc(12px * var(--pw-scale, 1)); padding: 2px 8px; border-radius: 10px; background: var(--pw-low); color: #fff; text-transform: capitalize; }
   .status { display: flex; align-items: center; gap: 10px; }
-  .status-icon { --mdc-icon-size: 30px; color: var(--secondary-text-color, #727272); }
+  .status-icon { --mdc-icon-size: calc(30px * var(--pw-scale, 1)); color: var(--secondary-text-color, #727272); }
   ha-card[data-mode="charging"] .status-icon { color: var(--pw-high); }
   ha-card[data-mode="discharging"] .status-icon { color: var(--pw-mid); }
-  .status-text { font-size: 16px; color: var(--primary-text-color, #212121); }
-  .status-sub { font-size: 12px; color: var(--secondary-text-color, #727272); margin-top: 2px; }
+  .status-text { font-size: calc(16px * var(--pw-scale, 1)); color: var(--primary-text-color, #212121); }
+  .status-sub { font-size: calc(12px * var(--pw-scale, 1)); color: var(--secondary-text-color, #727272); margin-top: 2px; }
   .today { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--divider-color, rgba(0,0,0,.12)); padding-top: 10px; }
-  .row { display: grid; grid-template-columns: 22px 1fr auto 64px; align-items: center; gap: 8px; font-size: 14px; color: var(--primary-text-color, #212121); }
+  .row { display: grid; grid-template-columns: 22px 1fr auto calc(64px * var(--pw-scale, 1)); align-items: center; gap: 8px; font-size: calc(14px * var(--pw-scale, 1)); color: var(--primary-text-color, #212121); }
   .row ha-icon { --mdc-icon-size: 18px; color: var(--secondary-text-color, #727272); }
   .row .kwh { color: var(--secondary-text-color, #727272); font-variant-numeric: tabular-nums; }
   .row .money { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; }
   .row.net { border-top: 1px dashed var(--divider-color, rgba(0,0,0,.12)); padding-top: 6px; }
-  .row.net .money { color: var(--pw-high); }
-  .row.net .money.neg { color: var(--pw-low); }
-  .foot { font-size: 11px; color: var(--error-color); }
+  .row.net .money { color: var(--success-color, #43a047); }
+  .row.net .money.neg { color: var(--error-color, #e53935); }
+  .foot { font-size: calc(11px * var(--pw-scale, 1)); color: var(--error-color); }
   .foot:empty { display: none; }
-  @media (max-width: 380px) { .battery { flex-basis: 72px; } .battery svg { width: 72px; } .soc { font-size: 20px; } }
-`;
+  `;
 
 // ---------- visual editor ----------
 
@@ -487,6 +560,73 @@ const EDITOR_SCHEMA = [
   },
   {
     type: "expandable",
+    title: "Layout and size",
+    flatten: true,
+    schema: [
+      {
+        name: "layout",
+        selector: {
+          select: {
+            mode: "box",
+            options: [
+              { value: "horizontal", label: "Battery beside details" },
+              { value: "vertical", label: "Battery above details" },
+            ],
+          },
+        },
+      },
+      { name: "battery_size", selector: { number: { min: 40, max: 240, step: 4, mode: "slider", unit_of_measurement: "px" } } },
+      { name: "text_size", selector: { number: { min: 70, max: 160, step: 5, mode: "slider", unit_of_measurement: "%" } } },
+      { name: "transparent", selector: { boolean: {} } },
+    ],
+  },
+  {
+    type: "expandable",
+    title: "Show and hide",
+    flatten: true,
+    schema: [
+      {
+        type: "grid",
+        name: "",
+        schema: [
+          { name: "show_name", selector: { boolean: {} } },
+          { name: "show_grid_badge", selector: { boolean: {} } },
+          { name: "show_status_detail", selector: { boolean: {} } },
+          { name: "show_rate", selector: { boolean: {} } },
+          { name: "show_today", selector: { boolean: {} } },
+          { name: "show_net", selector: { boolean: {} } },
+          { name: "show_reserve_line", selector: { boolean: {} } },
+          { name: "animate", selector: { boolean: {} } },
+        ],
+      },
+    ],
+  },
+  {
+    type: "expandable",
+    title: "Colours",
+    flatten: true,
+    schema: [
+      {
+        type: "grid",
+        name: "",
+        schema: [
+          { name: "color_high", selector: { color_rgb: {} } },
+          { name: "color_mid", selector: { color_rgb: {} } },
+          { name: "color_low", selector: { color_rgb: {} } },
+        ],
+      },
+      {
+        type: "grid",
+        name: "",
+        schema: [
+          { name: "mid_threshold", selector: { number: { min: 0, max: 100, step: 1, mode: "box", unit_of_measurement: "%" } } },
+          { name: "low_threshold", selector: { number: { min: 0, max: 100, step: 1, mode: "box", unit_of_measurement: "%" } } },
+        ],
+      },
+    ],
+  },
+  {
+    type: "expandable",
     title: "Advanced",
     flatten: true,
     schema: [
@@ -499,6 +639,7 @@ const EDITOR_SCHEMA = [
           { name: "stats_refresh", selector: { number: { min: 60, max: 3600, step: 30, mode: "box", unit_of_measurement: "s" } } },
         ],
       },
+      { name: "tap_more_info", selector: { boolean: {} } },
       { name: "invert_power", selector: { boolean: {} } },
     ],
   },
@@ -518,6 +659,24 @@ const EDITOR_LABELS = {
   idle_threshold: "Idle below",
   stats_refresh: "Cost refresh interval",
   invert_power: "Power sensor is positive while charging",
+  layout: "Layout",
+  battery_size: "Battery size",
+  text_size: "Text size",
+  transparent: "Transparent background",
+  show_name: "Title",
+  show_grid_badge: "Off-grid badge",
+  show_status_detail: "Time to full / reserve",
+  show_rate: "Current rate",
+  show_today: "Today's energy and cost",
+  show_net: "Net saving",
+  show_reserve_line: "Reserve line on battery",
+  animate: "Charge/discharge animation",
+  color_high: "High level",
+  color_mid: "Medium level",
+  color_low: "Low level",
+  mid_threshold: "Medium below",
+  low_threshold: "Low below",
+  tap_more_info: "Tap to open history",
 };
 
 const EDITOR_HELPERS = {
@@ -528,6 +687,9 @@ const EDITOR_HELPERS = {
   grid_status_entity: "Optional. Shows an 'Off grid' badge during a power cut.",
   rate_entity: "Price per kWh in the currency below. Leave blank to use your Octopus Energy rate sensor automatically.",
   capacity: "Used for the 'full in' and 'reaches reserve in' times. Powerwall 2 and 3 are 13.5 kWh each.",
+  transparent: "Removes the card background and border, for layering on other cards.",
+  color_low: "Leave a colour blank to use your theme's colour.",
+  tap_more_info: "Tap the battery, status or today's figures to open that sensor's history.",
 };
 
 class PowerwallCardEditor extends HTMLElement {

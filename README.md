@@ -61,6 +61,26 @@ Every option is optional:
 | `invert_power` | `false` | Set `true` if your power sensor is positive while charging |
 | `idle_threshold` | `50` | Watts below which the battery shows as idle |
 | `stats_refresh` | `300` | Seconds between cost recalculations |
+| **Layout and size** | | |
+| `layout` | `horizontal` | `horizontal` (battery beside details) or `vertical` (battery above) |
+| `battery_size` | `96` | Battery graphic width in px; the % text scales with it |
+| `text_size` | `100` | Text size in % |
+| `transparent` | `false` | Remove the card background and border |
+| **Show and hide** | | |
+| `show_name` | `true` | Title |
+| `show_grid_badge` | `true` | "Off grid" badge during a power cut |
+| `show_status_detail` | `true` | Time to full / to reserve, or kWh stored |
+| `show_rate` | `true` | Current import rate |
+| `show_today` | `true` | Today's energy and cost section |
+| `show_net` | `true` | Net saving row |
+| `show_reserve_line` | `true` | Dashed reserve line on the battery |
+| `animate` | `true` | Charge/discharge animation |
+| **Colours** | | |
+| `color_high` / `color_mid` / `color_low` | theme | `[r, g, b]` or any CSS colour |
+| `mid_threshold` | `50` | Level % below which `color_mid` is used |
+| `low_threshold` | `20` | Level % below which `color_low` is used |
+| **Behaviour** | | |
+| `tap_more_info` | `true` | Tap the battery, status or today's rows to open that sensor's history |
 
 If your Tesla site isn't named "My Home", your entity IDs will differ: set the
 entity options to match.
