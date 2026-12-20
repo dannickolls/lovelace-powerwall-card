@@ -37,6 +37,9 @@ Intelligent Go) come out right and no extra sensors or helpers are needed.
 
 ## Configuration
 
+Add the card from the dashboard editor (search for **Powerwall**). Every setting
+can be changed in the card's visual editor, or in YAML:
+
 ```yaml
 type: custom:powerwall-card
 ```

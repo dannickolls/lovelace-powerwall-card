@@ -38,8 +38,16 @@ class PowerwallCard extends HTMLElement {
     return {};
   }
 
+  static getConfigElement() {
+    return document.createElement("powerwall-card-editor");
+  }
+
   setConfig(config) {
-    this._config = { ...DEFAULTS, ...(config || {}) };
+    // Blank values from the visual editor fall back to the defaults.
+    const set = Object.fromEntries(
+      Object.entries(config || {}).filter(([, v]) => v !== null && v !== undefined && v !== "")
+    );
+    this._config = { ...DEFAULTS, ...set };
     this._stats = null;
     this._statsFetchedAt = 0;
     this._statsDay = null;
@@ -441,6 +449,150 @@ const STYLE = `
   .foot:empty { display: none; }
   @media (max-width: 380px) { .battery { flex-basis: 72px; } .battery svg { width: 72px; } .soc { font-size: 20px; } }
 `;
+
+// ---------- visual editor ----------
+
+const EDITOR_SCHEMA = [
+  { name: "name", selector: { text: {} } },
+  {
+    type: "expandable",
+    title: "Battery entities",
+    flatten: true,
+    schema: [
+      { name: "soc_entity", selector: { entity: { domain: "sensor", device_class: "battery" } } },
+      { name: "power_entity", selector: { entity: { domain: "sensor", device_class: "power" } } },
+      { name: "charged_entity", selector: { entity: { domain: "sensor", device_class: "energy" } } },
+      { name: "discharged_entity", selector: { entity: { domain: "sensor", device_class: "energy" } } },
+      { name: "reserve_entity", selector: { entity: { domain: ["number", "sensor"] } } },
+      { name: "grid_status_entity", selector: { entity: { domain: "sensor" } } },
+    ],
+  },
+  {
+    type: "expandable",
+    title: "Tariff",
+    flatten: true,
+    schema: [
+      { name: "rate_entity", selector: { entity: { domain: "sensor" } } },
+      {
+        name: "currency",
+        selector: {
+          select: {
+            mode: "dropdown",
+            custom_value: true,
+            options: ["GBP", "EUR", "USD", "AUD", "NZD", "CAD"],
+          },
+        },
+      },
+    ],
+  },
+  {
+    type: "expandable",
+    title: "Advanced",
+    flatten: true,
+    schema: [
+      {
+        type: "grid",
+        name: "",
+        schema: [
+          { name: "capacity", selector: { number: { min: 1, max: 200, step: 0.1, mode: "box", unit_of_measurement: "kWh" } } },
+          { name: "idle_threshold", selector: { number: { min: 0, max: 2000, step: 10, mode: "box", unit_of_measurement: "W" } } },
+          { name: "stats_refresh", selector: { number: { min: 60, max: 3600, step: 30, mode: "box", unit_of_measurement: "s" } } },
+        ],
+      },
+      { name: "invert_power", selector: { boolean: {} } },
+    ],
+  },
+];
+
+const EDITOR_LABELS = {
+  name: "Title",
+  soc_entity: "Battery level",
+  power_entity: "Battery power",
+  charged_entity: "Energy charged today",
+  discharged_entity: "Energy discharged today",
+  reserve_entity: "Backup reserve",
+  grid_status_entity: "Grid status",
+  rate_entity: "Electricity import rate",
+  currency: "Currency",
+  capacity: "Usable capacity",
+  idle_threshold: "Idle below",
+  stats_refresh: "Cost refresh interval",
+  invert_power: "Power sensor is positive while charging",
+};
+
+const EDITOR_HELPERS = {
+  power_entity: "Tesla reports negative while charging. If the card shows charging and discharging the wrong way round, turn on the last switch under Advanced.",
+  charged_entity: "A sensor that resets to zero every day.",
+  discharged_entity: "A sensor that resets to zero every day.",
+  reserve_entity: "Optional. Shows a dashed line and the time left until the reserve is reached.",
+  grid_status_entity: "Optional. Shows an 'Off grid' badge during a power cut.",
+  rate_entity: "Price per kWh in the currency below. Leave blank to use your Octopus Energy rate sensor automatically.",
+  capacity: "Used for the 'full in' and 'reaches reserve in' times. Powerwall 2 and 3 are 13.5 kWh each.",
+};
+
+class PowerwallCardEditor extends HTMLElement {
+  setConfig(config) {
+    this._config = { ...config };
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this._form) this._form.hass = hass;
+  }
+
+  async connectedCallback() {
+    // ha-form is loaded lazily by Home Assistant; make sure it exists.
+    if (!customElements.get("ha-form") && window.loadCardHelpers) {
+      try {
+        const helpers = await window.loadCardHelpers();
+        const c = await helpers.createCardElement({ type: "entities", entities: [] });
+        if (c && c.constructor.getConfigElement) await c.constructor.getConfigElement();
+      } catch (e) {
+        /* ignore: form will render once HA has loaded it */
+      }
+    }
+    this._render();
+  }
+
+  _data() {
+    // Show defaults in the form, except the rate (blank = auto-detect).
+    const { type, ...rest } = this._config || {};
+    return { ...DEFAULTS, rate_entity: undefined, ...rest };
+  }
+
+  _render() {
+    if (!this._config || !customElements.get("ha-form")) return;
+    if (!this._form) {
+      this._form = document.createElement("ha-form");
+      this._form.schema = EDITOR_SCHEMA;
+      this._form.computeLabel = (s) => EDITOR_LABELS[s.name] || s.name;
+      this._form.computeHelper = (s) => EDITOR_HELPERS[s.name];
+      this._form.addEventListener("value-changed", (ev) => this._changed(ev));
+      this.appendChild(this._form);
+    }
+    this._form.hass = this._hass;
+    this._form.data = this._data();
+  }
+
+  _changed(ev) {
+    ev.stopPropagation();
+    const value = ev.detail.value || {};
+    // Only store what differs from the defaults, so the YAML stays short.
+    const config = { type: this._config.type || "custom:powerwall-card" };
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined || v === null || v === "") continue;
+      if (k in DEFAULTS && DEFAULTS[k] === v) continue;
+      config[k] = v;
+    }
+    this._config = config;
+    this.dispatchEvent(
+      new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true })
+    );
+  }
+}
+
+customElements.define("powerwall-card-editor", PowerwallCardEditor);
 
 customElements.define("powerwall-card", PowerwallCard);
 
