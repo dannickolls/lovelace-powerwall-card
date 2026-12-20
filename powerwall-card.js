@@ -1,0 +1,453 @@
+/*
+ * Powerwall Card — a Lovelace card for a Tesla Powerwall.
+ *
+ * Shows battery level, charging / discharging state and rate, and today's
+ * energy in and out of the battery with what it cost / saved. Cost is worked
+ * out in the browser from Home Assistant's 5-minute statistics: each 5-minute
+ * slice of energy is priced at the tariff rate in force during that slice,
+ * so it handles time-of-use tariffs (e.g. Octopus Intelligent Go) correctly
+ * and needs no extra helpers or YAML sensors.
+ */
+
+const DEFAULTS = {
+  name: "Powerwall",
+  soc_entity: "sensor.my_home_percentage_charged",
+  power_entity: "sensor.my_home_battery_power",
+  charged_entity: "sensor.my_home_battery_charged",
+  discharged_entity: "sensor.my_home_battery_discharged",
+  // Import tariff rate in <currency>/kWh. Left empty, the card uses the first
+  // Octopus Energy import "current rate" sensor it finds.
+  rate_entity: null,
+  reserve_entity: "number.my_home_backup_reserve",
+  grid_status_entity: "sensor.my_home_grid_status",
+  capacity: 13.5, // kWh usable
+  currency: "GBP",
+  // Tesla reports negative battery power while charging. Set true if yours is
+  // the other way round.
+  invert_power: false,
+  // Below this many watts the battery is shown as idle.
+  idle_threshold: 50,
+  // How often to refresh the cost figures from statistics (seconds).
+  stats_refresh: 300,
+};
+
+const STAT_TTL_FALLBACK = 300;
+
+class PowerwallCard extends HTMLElement {
+  static getStubConfig() {
+    return {};
+  }
+
+  setConfig(config) {
+    this._config = { ...DEFAULTS, ...(config || {}) };
+    this._stats = null;
+    this._statsFetchedAt = 0;
+    this._statsDay = null;
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    this._renderSkeleton();
+  }
+
+  getCardSize() {
+    return 4;
+  }
+
+  getGridOptions() {
+    return { columns: 12, min_columns: 6, rows: 4 };
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._config.rate_entity) {
+      const auto = Object.keys(hass.states).find((id) =>
+        /^sensor\.octopus_energy_electricity_(?!.*_export_).+_current_rate$/.test(id)
+      );
+      if (auto) this._config = { ...this._config, rate_entity: auto };
+    }
+    this._maybeFetchStats();
+    this._update();
+  }
+
+  connectedCallback() {
+    this._timer = setInterval(() => {
+      this._maybeFetchStats();
+      this._update();
+    }, 30000);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._timer);
+  }
+
+  // ---------- helpers ----------
+
+  _num(entityId) {
+    const st = entityId && this._hass && this._hass.states[entityId];
+    if (!st) return null;
+    const v = parseFloat(st.state);
+    return Number.isFinite(v) ? v : null;
+  }
+
+  _powerKw() {
+    const st = this._hass.states[this._config.power_entity];
+    if (!st) return null;
+    let v = parseFloat(st.state);
+    if (!Number.isFinite(v)) return null;
+    const unit = (st.attributes.unit_of_measurement || "kW").toLowerCase();
+    if (unit === "w") v /= 1000;
+    else if (unit === "mw") v *= 1000;
+    // Normalise to: positive = charging.
+    return this._config.invert_power ? v : -v;
+  }
+
+  _money(v) {
+    if (v == null || !Number.isFinite(v)) return "—";
+    try {
+      return new Intl.NumberFormat(this._hass?.locale?.language || undefined, {
+        style: "currency",
+        currency: this._config.currency,
+      }).format(v);
+    } catch (e) {
+      return v.toFixed(2);
+    }
+  }
+
+  _kwh(v) {
+    return v == null ? "—" : `${v.toFixed(2)} kWh`;
+  }
+
+  _duration(hours) {
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 99) return null;
+    const h = Math.floor(hours);
+    const m = Math.round((hours - h) * 60);
+    if (h === 0) return `${m}m`;
+    return `${h}h ${String(m).padStart(2, "0")}m`;
+  }
+
+  // ---------- statistics / cost ----------
+
+  _maybeFetchStats() {
+    if (!this._hass || this._fetching) return;
+    const now = Date.now();
+    const today = new Date().toDateString();
+    const ttl = (this._config.stats_refresh || STAT_TTL_FALLBACK) * 1000;
+    if (this._statsDay === today && now - this._statsFetchedAt < ttl) return;
+    this._fetchStats(today);
+  }
+
+  async _fetchStats(today) {
+    const c = this._config;
+    this._fetching = true;
+    try {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      const ids = [c.charged_entity, c.discharged_entity, c.rate_entity].filter(Boolean);
+      const res = await this._hass.callWS({
+        type: "recorder/statistics_during_period",
+        start_time: start.toISOString(),
+        end_time: new Date().toISOString(),
+        statistic_ids: ids,
+        period: "5minute",
+        types: ["change", "mean"],
+        units: { energy: "kWh" },
+      });
+
+      const toMs = (t) => (typeof t === "number" ? t : Date.parse(t));
+      const rateRows = (res[c.rate_entity] || [])
+        .filter((r) => r.mean != null)
+        .map((r) => [toMs(r.start), r.mean]);
+      const rateMap = new Map(rateRows);
+
+      const price = (rows) => {
+        let kwh = 0;
+        let cost = 0;
+        let lastRate = rateRows.length ? rateRows[0][1] : this._num(c.rate_entity);
+        for (const r of rows || []) {
+          const t = toMs(r.start);
+          if (rateMap.has(t)) lastRate = rateMap.get(t);
+          const ch = r.change || 0;
+          if (ch <= 0) continue;
+          kwh += ch;
+          if (lastRate != null) cost += ch * lastRate;
+        }
+        return { kwh, cost };
+      };
+
+      this._stats = {
+        charged: price(res[c.charged_entity]),
+        discharged: price(res[c.discharged_entity]),
+      };
+      this._statsDay = today;
+      this._statsFetchedAt = Date.now();
+      this._statsError = null;
+    } catch (e) {
+      this._statsError = e && e.message ? e.message : String(e);
+      this._statsFetchedAt = Date.now(); // back off, don't hammer
+      // eslint-disable-next-line no-console
+      console.warn("powerwall-card: statistics fetch failed", e);
+    } finally {
+      this._fetching = false;
+      this._update();
+    }
+  }
+
+  // Statistics lag the live sensor by up to ~10 minutes. Price the gap
+  // between the live daily total and the statistics total at the current rate.
+  _today(kind) {
+    const c = this._config;
+    const live = this._num(kind === "charged" ? c.charged_entity : c.discharged_entity);
+    const s = this._stats && this._stats[kind];
+    const rate = this._num(c.rate_entity);
+    if (!s) return { kwh: live, cost: null };
+    let { kwh, cost } = s;
+    if (live != null && live > kwh && rate != null) {
+      cost += (live - kwh) * rate;
+      kwh = live;
+    }
+    return { kwh: live != null ? live : kwh, cost };
+  }
+
+  // ---------- rendering ----------
+
+  _renderSkeleton() {
+    this.shadowRoot.innerHTML = `
+      <style>${STYLE}</style>
+      <ha-card>
+        <div class="wrap">
+          <div class="battery">
+            <svg viewBox="0 0 100 180" aria-hidden="true">
+              <defs>
+                <clipPath id="inner"><rect x="12" y="17" width="76" height="151" rx="8"/></clipPath>
+                <clipPath id="level"><rect class="level" x="12" y="168" width="76" height="0"/></clipPath>
+              </defs>
+              <rect class="term" x="35" y="1" width="30" height="10" rx="3"/>
+              <rect class="body" x="5" y="10" width="90" height="165" rx="14"/>
+              <g clip-path="url(#inner)">
+                <rect class="fill" x="12" y="168" width="76" height="0"/>
+                <g clip-path="url(#level)">
+                  <g class="flow">
+                    ${[0, 1, 2, 3, 4, 5, 6, 7, 8]
+                      .map((i) => `<path d="M30 ${i * 40 - 160} l20 -14 l20 14" />`)
+                      .join("")}
+                  </g>
+                </g>
+              </g>
+              <line class="reserve" x1="12" x2="88" y1="0" y2="0"/>
+            </svg>
+            <div class="soc"><span class="soc-val">—</span><span class="pct">%</span></div>
+          </div>
+          <div class="info">
+            <div class="header">
+              <div class="name"></div>
+              <div class="grid-chip"></div>
+            </div>
+            <div class="status">
+              <ha-icon class="status-icon" icon="mdi:battery"></ha-icon>
+              <div>
+                <div class="status-text">—</div>
+                <div class="status-sub"></div>
+              </div>
+            </div>
+            <div class="today">
+              <div class="row">
+                <ha-icon icon="mdi:battery-arrow-up"></ha-icon>
+                <span class="label">Charged today</span>
+                <span class="kwh c-kwh">—</span>
+                <span class="money c-cost">—</span>
+              </div>
+              <div class="row">
+                <ha-icon icon="mdi:battery-arrow-down"></ha-icon>
+                <span class="label">Discharged today</span>
+                <span class="kwh d-kwh">—</span>
+                <span class="money d-cost">—</span>
+              </div>
+              <div class="row net">
+                <ha-icon icon="mdi:piggy-bank-outline"></ha-icon>
+                <span class="label">Net saving</span>
+                <span class="kwh"></span>
+                <span class="money n-cost">—</span>
+              </div>
+            </div>
+            <div class="foot"></div>
+          </div>
+        </div>
+      </ha-card>`;
+    const $ = (s) => this.shadowRoot.querySelector(s);
+    this._el = {
+      card: $("ha-card"),
+      fill: $(".fill"),
+      level: $(".level"),
+      flow: $(".flow"),
+      reserve: $(".reserve"),
+      soc: $(".soc-val"),
+      name: $(".name"),
+      chip: $(".grid-chip"),
+      icon: $(".status-icon"),
+      statusText: $(".status-text"),
+      statusSub: $(".status-sub"),
+      cKwh: $(".c-kwh"),
+      cCost: $(".c-cost"),
+      dKwh: $(".d-kwh"),
+      dCost: $(".d-cost"),
+      nCost: $(".n-cost"),
+      foot: $(".foot"),
+    };
+    for (const k of ["c", "d", "n"]) {
+      this._el[`${k}Cost`].title = "";
+    }
+  }
+
+  _update() {
+    if (!this._hass || !this._el) return;
+    const c = this._config;
+    const e = this._el;
+
+    const soc = this._num(c.soc_entity);
+    const reserve = this._num(c.reserve_entity);
+    const kw = this._powerKw();
+    const rate = this._num(c.rate_entity);
+    const idleKw = (c.idle_threshold || 0) / 1000;
+
+    let mode = "idle";
+    if (kw != null && kw > idleKw) mode = "charging";
+    else if (kw != null && kw < -idleKw) mode = "discharging";
+
+    // Battery graphic
+    const pct = soc == null ? 0 : Math.max(0, Math.min(100, soc));
+    const h = (151 * pct) / 100;
+    e.fill.setAttribute("y", String(168 - h));
+    e.fill.setAttribute("height", String(h));
+    e.level.setAttribute("y", String(168 - h));
+    e.level.setAttribute("height", String(h));
+    let level = "high";
+    if (pct < 20) level = "low";
+    else if (pct < 50) level = "mid";
+    e.card.dataset.level = level;
+    e.card.dataset.mode = mode;
+    e.soc.textContent = soc == null ? "—" : Math.round(soc);
+
+    if (reserve != null && reserve > 0 && reserve < 100) {
+      const y = 168 - (151 * reserve) / 100;
+      e.reserve.setAttribute("y1", y);
+      e.reserve.setAttribute("y2", y);
+      e.reserve.style.display = "";
+    } else {
+      e.reserve.style.display = "none";
+    }
+
+    // Animation speed scales with power (faster = more kW).
+    const speed = kw == null ? 0 : Math.abs(kw);
+    const dur = speed > 0 ? Math.max(0.6, 3.2 - speed * 0.5) : 0;
+    e.flow.style.animationDuration = `${dur}s`;
+
+    // Header
+    e.name.textContent = c.name;
+    const grid = c.grid_status_entity && this._hass.states[c.grid_status_entity];
+    if (grid && grid.state && grid.state !== "on_grid") {
+      e.chip.textContent = grid.state === "off_grid" || grid.state === "islanded" ? "Off grid" : grid.state.replace(/_/g, " ");
+      e.chip.style.display = "";
+    } else {
+      e.chip.style.display = "none";
+    }
+
+    // Status
+    const absKw = kw == null ? null : Math.abs(kw);
+    const kwTxt = absKw == null ? "" : absKw < 1 ? `${Math.round(absKw * 1000)} W` : `${absKw.toFixed(2)} kW`;
+    let sub = "";
+    if (mode === "charging") {
+      e.icon.setAttribute("icon", "mdi:battery-charging");
+      e.statusText.innerHTML = `Charging <b>${kwTxt}</b>`;
+      if (soc != null && c.capacity) {
+        const t = this._duration((c.capacity * (100 - soc)) / 100 / absKw);
+        if (t) sub = `Full in ${t}`;
+      }
+    } else if (mode === "discharging") {
+      e.icon.setAttribute("icon", "mdi:battery-arrow-down");
+      e.statusText.innerHTML = `Discharging <b>${kwTxt}</b>`;
+      if (soc != null && c.capacity) {
+        const floor = reserve != null ? reserve : 0;
+        const t = this._duration((c.capacity * (soc - floor)) / 100 / absKw);
+        if (t) sub = `${floor > 0 ? `Reaches ${Math.round(floor)}% reserve` : "Empty"} in ${t}`;
+      }
+    } else {
+      e.icon.setAttribute("icon", "mdi:battery");
+      e.statusText.textContent = kw == null ? "Unavailable" : "Idle";
+      if (soc != null && c.capacity) sub = `${((c.capacity * soc) / 100).toFixed(1)} of ${c.capacity} kWh stored`;
+    }
+    if (rate != null) {
+      const p = rate * 100;
+      sub += `${sub ? " · " : ""}Rate ${p.toFixed(p < 10 ? 1 : 0)}p/kWh`;
+    }
+    e.statusSub.textContent = sub;
+
+    // Today
+    const ch = this._today("charged");
+    const dis = this._today("discharged");
+    e.cKwh.textContent = this._kwh(ch.kwh);
+    e.dKwh.textContent = this._kwh(dis.kwh);
+    e.cCost.textContent = this._money(ch.cost);
+    e.dCost.textContent = this._money(dis.cost);
+    e.cCost.title = "What the energy put into the battery cost, priced at the rate in force at the time";
+    e.dCost.title = "What the energy taken from the battery would have cost from the grid at the time";
+    const net = ch.cost != null && dis.cost != null ? dis.cost - ch.cost : null;
+    e.nCost.textContent = this._money(net);
+    e.nCost.classList.toggle("neg", net != null && net < 0);
+
+    e.foot.textContent = this._statsError ? `Cost unavailable: ${this._statsError}` : "";
+  }
+}
+
+const STYLE = `
+  :host { display: block; }
+  ha-card { padding: 16px; --pw-high: var(--success-color, #43a047); --pw-mid: var(--warning-color, #ffa000); --pw-low: var(--error-color, #e53935); }
+  ha-card[data-level="high"] { --pw-fill: var(--pw-high); }
+  ha-card[data-level="mid"]  { --pw-fill: var(--pw-mid); }
+  ha-card[data-level="low"]  { --pw-fill: var(--pw-low); }
+  .wrap { display: flex; gap: 20px; align-items: center; }
+  .battery { position: relative; flex: 0 0 96px; }
+  .battery svg { width: 96px; height: auto; display: block; overflow: visible; }
+  .term { fill: var(--secondary-text-color, #727272); opacity: .6; }
+  .body { fill: none; stroke: var(--secondary-text-color, #727272); stroke-width: 4; opacity: .6; }
+  .fill { fill: var(--pw-fill); transition: y .8s ease, height .8s ease, fill .4s; opacity: .9; }
+  .reserve { stroke: var(--primary-text-color, #212121); stroke-width: 1.5; stroke-dasharray: 4 3; opacity: .55; }
+  .flow { display: none; }
+  .flow path { fill: none; stroke: rgba(255,255,255,.55); stroke-width: 6; stroke-linecap: round; stroke-linejoin: round; }
+  ha-card[data-mode="charging"] .flow { display: inline; animation: pw-up linear infinite; }
+  ha-card[data-mode="discharging"] .flow { display: inline; animation: pw-down linear infinite; }
+  ha-card[data-mode="discharging"] .flow path { transform: scaleY(-1); transform-box: fill-box; transform-origin: center; }
+  @keyframes pw-up   { from { transform: translateY(200px); } to { transform: translateY(160px); } }
+  @keyframes pw-down { from { transform: translateY(160px); } to { transform: translateY(200px); } }
+  .soc { position: absolute; inset: 10px 0 0 0; display: flex; align-items: center; justify-content: center;
+         font-size: 26px; font-weight: 600; color: var(--primary-text-color, #212121); text-shadow: 0 0 6px var(--card-background-color, #fff); pointer-events: none; }
+  .soc .pct { font-size: 14px; margin-left: 1px; opacity: .8; }
+  .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+  .header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .name { font-size: 18px; font-weight: 500; color: var(--primary-text-color, #212121); }
+  .grid-chip { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--pw-low); color: #fff; text-transform: capitalize; }
+  .status { display: flex; align-items: center; gap: 10px; }
+  .status-icon { --mdc-icon-size: 30px; color: var(--secondary-text-color, #727272); }
+  ha-card[data-mode="charging"] .status-icon { color: var(--pw-high); }
+  ha-card[data-mode="discharging"] .status-icon { color: var(--pw-mid); }
+  .status-text { font-size: 16px; color: var(--primary-text-color, #212121); }
+  .status-sub { font-size: 12px; color: var(--secondary-text-color, #727272); margin-top: 2px; }
+  .today { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--divider-color, rgba(0,0,0,.12)); padding-top: 10px; }
+  .row { display: grid; grid-template-columns: 22px 1fr auto 64px; align-items: center; gap: 8px; font-size: 14px; color: var(--primary-text-color, #212121); }
+  .row ha-icon { --mdc-icon-size: 18px; color: var(--secondary-text-color, #727272); }
+  .row .kwh { color: var(--secondary-text-color, #727272); font-variant-numeric: tabular-nums; }
+  .row .money { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .row.net { border-top: 1px dashed var(--divider-color, rgba(0,0,0,.12)); padding-top: 6px; }
+  .row.net .money { color: var(--pw-high); }
+  .row.net .money.neg { color: var(--pw-low); }
+  .foot { font-size: 11px; color: var(--error-color); }
+  .foot:empty { display: none; }
+  @media (max-width: 380px) { .battery { flex-basis: 72px; } .battery svg { width: 72px; } .soc { font-size: 20px; } }
+`;
+
+customElements.define("powerwall-card", PowerwallCard);
+
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: "powerwall-card",
+  name: "Powerwall Card",
+  description: "Tesla Powerwall level, charge/discharge rate and today's cost.",
+  preview: true,
+});
